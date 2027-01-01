@@ -347,6 +347,136 @@ class TestBlockingOperations:
         assert elapsed >= 0.4
 
 
+class TestStalledServer:
+    """A request that times out because the server didn't answer at all."""
+
+    @pytest.fixture
+    def stall(self, server, monkeypatch):
+        monkeypatch.setattr(TupleSpaceClient, "_timeout_for", staticmethod(lambda sec: 0.2))
+
+        def stall(seconds):
+            server.loop.call_soon_threadsafe(time.sleep, seconds)
+            time.sleep(0.05)
+
+        return stall
+
+    def test_late_response_is_not_the_next_answer(self, client, stall):
+        client.write(("a", 1))
+        client.write(("b", 2))
+        stall(0.5)
+        with pytest.raises(TimeoutError):
+            client.read(("a", WILDCARD), sec=0)
+        time.sleep(0.5)  # the late response has been sent by now
+        assert client.read(("b", WILDCARD), sec=0) == ("b", 2)
+        assert client.size() == 2
+
+    def test_reconnecting_also_times_out(self, client, stall):
+        """A server that is still stalled must not hold the next request."""
+        stall(1.0)
+        for _ in range(2):
+            start = time.time()
+            with pytest.raises(TimeoutError):
+                client.take(("a",), sec=0)
+            assert time.time() - start < 0.5
+
+    def test_reconnects_with_its_token(self, server_port, monkeypatch):
+        runner = ServerRunner(server_port)
+        runner.server_kwargs = {"auth_token": "secret"}
+        runner.start()
+        try:
+            with TupleSpaceClient("localhost", server_port, auth_token="secret") as c:
+                c.write(("a", 1))
+                with monkeypatch.context() as patch:
+                    patch.setattr(TupleSpaceClient, "_timeout_for", staticmethod(lambda sec: 0.2))
+                    runner.loop.call_soon_threadsafe(time.sleep, 0.5)
+                    time.sleep(0.05)
+                    with pytest.raises(TimeoutError):
+                        c.read(("a", WILDCARD), sec=0)
+                assert c.read(("a", WILDCARD), sec=0) == ("a", 1)
+        finally:
+            runner.stop()
+
+    def test_disconnect_after_a_timeout_stays_disconnected(self, client, stall):
+        stall(0.5)
+        with pytest.raises(TimeoutError):
+            client.take(("a",), sec=0)
+        client.disconnect()
+        with pytest.raises(RuntimeError, match="Not connected"):
+            client.size()
+
+
+class TestHangUp:
+    """hang_up() stops a worker that is parked with no timeout."""
+
+    def park(self, client, template):
+        """Block ``client`` in take on another thread; return it and its outcome."""
+        outcome = []
+
+        def work():
+            try:
+                outcome.append(client.take(template))
+            except Exception as exc:
+                outcome.append(exc)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        time.sleep(0.2)
+        assert thread.is_alive()
+        return thread, outcome
+
+    def test_ends_a_blocked_take(self, client, server_port):
+        with TupleSpaceClient("localhost", server_port) as worker:
+            thread, outcome = self.park(worker, ("job", WILDCARD))
+            worker.hang_up()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+            assert isinstance(outcome[0], ConnectionError)
+        # Its take is gone from the server too: a new job is left for others.
+        client.write(("job", 1))
+        time.sleep(0.1)
+        assert client.take(("job", WILDCARD), sec=0) == ("job", 1)
+
+    def test_a_tuple_is_returned_or_put_back_never_lost(self, client, server_port):
+        for i in range(30):
+            with TupleSpaceClient("localhost", server_port) as worker:
+                outcome = []
+
+                def work():
+                    try:
+                        outcome.append(worker.take(("job", WILDCARD)))
+                    except ConnectionError:
+                        pass
+
+                thread = threading.Thread(target=work)
+                thread.start()
+                time.sleep(0.01)
+                writer = threading.Thread(target=client.write, args=(("job", i),))
+                writer.start()
+                worker.hang_up()
+                writer.join(timeout=2)
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+            left = client.take(("job", WILDCARD), sec=1 if not outcome else 0)
+            assert [t for t in (*outcome, left) if t] == [("job", i)]
+
+    def test_refuses_requests_until_connected_again(self, client):
+        client.hang_up()
+        for _ in range(2):
+            with pytest.raises(ConnectionError):
+                client.size()
+        client.disconnect()
+        client.connect()
+        assert client.size() == 0
+
+    def test_before_connecting_or_after_disconnecting(self, server_port):
+        client = TupleSpaceClient("localhost", server_port)
+        client.hang_up()
+        client.disconnect()
+        client.hang_up()
+        with pytest.raises(ConnectionError):
+            client.size()
+
+
 class TestPersistence:
     """Tests for snapshot load/store across process lifetime."""
 
