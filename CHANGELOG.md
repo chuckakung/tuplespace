@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
+### Added
+
+- ``TupleSpaceClient.hang_up()`` ends a request that another thread is
+  blocked in, with a ``ConnectionError``. A worker can now park in ``take``
+  with no timeout and still be stopped, instead of polling with a short one.
+  A tuple already on its way is still returned, and the server puts back one
+  it had claimed but not sent.
+
+### Fixed
+
+- After a request timed out, the client kept the connection, so a late
+  response was read as the answer to the next request, and every answer after
+  that was one behind. The client now drops the connection, and the next
+  request opens a new one.
+
 ## [0.5.0] - 2026-09-03
 
 ### Added
@@ -216,6 +233,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples: producer/consumer over TCP.
 - GitHub Actions workflow running pytest on Python 3.10, 3.11, 3.12.
 
+[0.6.0]: https://github.com/chuckakung/tuplespace/releases/tag/v0.6.0
 [0.5.0]: https://github.com/chuckakung/tuplespace/releases/tag/v0.5.0
 [0.4.0]: https://github.com/chuckakung/tuplespace/releases/tag/v0.4.0
 [0.3.0]: https://github.com/chuckakung/tuplespace/releases/tag/v0.3.0

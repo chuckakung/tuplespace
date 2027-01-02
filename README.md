@@ -96,6 +96,24 @@ result = ts.take(("task", WILDCARD, WILDCARD), sec=30)
 result = ts.take(("task", WILDCARD, WILDCARD), sec=0)
 ```
 
+A finite wait raises `TimeoutError` if the server doesn't answer at all within a
+few seconds of `sec`, for example because it was paused. The client reconnects on
+its next request.
+
+A worker should block forever rather than poll. To stop it, call `hang_up()` from
+another thread; the blocked call raises `ConnectionError`:
+
+```python
+def work(ts):
+    try:
+        while True:
+            handle(ts.take(("task", WILDCARD, WILDCARD)))
+    except ConnectionError:
+        pass  # hung up, or the server went away
+
+ts.hang_up()  # from another thread
+```
+
 ### Pattern matching
 
 ```python
